@@ -35,8 +35,8 @@ HORIZON_RATIO = 0.5              # mode "horizon": buang 50% bagian atas frame
 POLYGON_RATIO = [                # (x/lebar, y/tinggi): kiri-bawah, kanan-bawah, kanan-atas, kiri-atas
     (-0.20, 1.00),               # x negatif = di luar frame (sengaja, supaya marka kiri tidak terpotong)
     (1.10, 1.00),
-    (0.65, 0.45),
-    (0.37, 0.45),
+    (0.8, 0.45),
+    (0.2, 0.45),
 ]
 ROI_FALLBACK = True              # True -> jika ROI menghasilkan <2 garis, coba ulang hanya dengan membuang langit
 
@@ -66,7 +66,7 @@ YELLOW_HI = (40, 255, 255)       # HSV atas
 COLOR_BAND_PX = 6                # tebal pita baris ukur (px), total +/-COLOR_BAND_PX
 COLOR_MIN_MARK_PX = 3            # lebar minimal marka di baris ukur (px)
 COLOR_VERIFY_PX = 25             # jendela vertikal uji kesinambungan (px)
-COLOR_VERTICAL_RATIO = 0.6       # minimal fraksi baris berisi kuning di jendela itu
+COLOR_VERTICAL_RATIO = 0.5       # minimal fraksi baris berisi kuning di jendela itu
 COLOR_MATCH_TOL_RATIO = 0.30     # toleransi geser marka dari prediksi (x lebar lane)
 COLOR_PAIR_MIN_RATIO = 0.55      # lebar pasangan minimal (x lebar lane tersimpan)
 COLOR_PAIR_MAX_RATIO = 1.50      # lebar pasangan maksimal (x lebar lane tersimpan)
