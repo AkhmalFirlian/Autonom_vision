@@ -6,265 +6,203 @@ import serial
 # =========================================================
 # KONFIGURASI
 # =========================================================
-VIDEO_PATH = r"D:\College\Autonom Car\Road\POV11.mp4"   # ganti sesuai video / 0 untuk webcam
-LOOP_VIDEO = True            # True -> video diulang dari awal saat selesai
+# --- Kamera ---
+CAMERA_INDEX = 1                 # 0 = webcam laptop, 1 = USB eksternal (tergantung perangkat)
+FRAME_W, FRAME_H = 640, 480      # spek kamera
 
-USE_SERIAL = True            # False -> uji deteksi saja tanpa Arduino
-SERIAL_PORT = "COM3"         # sesuaikan dengan port Arduino master (tutup Serial Monitor Arduino IDE!)
-BAUDRATE = 115200            # harus sama dengan Serial.begin() di master
-SEND_INTERVAL = 0.1          # detik (10 Hz)
+# --- Serial ke Arduino MASTER ---
+USE_SERIAL = True                # False -> uji deteksi saja tanpa Arduino
+SERIAL_PORT = "COM3"             # port Arduino master (tutup Serial Monitor Arduino IDE!)
+BAUDRATE = 115200                # harus sama dengan Serial.begin() di master
+SEND_INTERVAL = 0.1              # detik (10 Hz). Mega menganggap data basi setelah 500 ms
+RECONNECT_INTERVAL = 2.0         # detik, coba sambung ulang bila serial putus
 
-# Protokol ke Arduino: tiap SEND_INTERVAL dikirim satu baris berisi nilai error (px), mis. "-45\n"
-# Arduino yang memutuskan: error > 15 -> kanan (2), error < -15 -> kiri (1), selain itu lurus (0)
-TURN_THRESHOLD = 15          # px, hanya untuk teks di layar (keputusan sebenarnya ada di Arduino)
-ERROR_LIMIT = 999            # px, error dipotong ke rentang -999..999 sebelum dikirim
-CMD_MAP = {"STRAIGHT": '0', "TURN LEFT": '1', "TURN RIGHT": '2'}   # hanya untuk tampilan/terminal
+# Protokol ke master (sama dengan code 2): tiap SEND_INTERVAL dikirim SATU baris
+# berisi nilai error (px), mis. "-45\n". Master/Mega yang memutuskan arah dan besar belok.
+#
+# Arduino dikalibrasi untuk error pada frame 1280 px. Karena frame di sini 640 px,
+# error dikalikan ERROR_SCALE supaya setara skala 1280 px (deadband 15 px, AUTO_GAIN).
+ERROR_SCALE = 1280.0 / FRAME_W
+ERROR_LIMIT = 999                # px, error dipotong ke rentang -999..999 sebelum dikirim
+TURN_THRESHOLD = 15              # px (skala terkirim), hanya untuk teks di layar
 
-PRINT_MASTER_REPLY = True    # True -> tampilkan balasan master ("Kirim: error ...") di terminal
+# --- ROI ---
+#   "none"    : tanpa ROI, seluruh frame dipakai
+#   "horizon" : ROI persegi sederhana, bagian atas (langit/gedung) dibuang
+#   "polygon" : ROI trapesium (proporsional terhadap ukuran frame)
+ROI_MODE = "polygon"
+HORIZON_RATIO = 0.5              # mode "horizon": buang 50% bagian atas frame
+POLYGON_RATIO = [                # (x/lebar, y/tinggi): kiri-bawah, kanan-bawah, kanan-atas, kiri-atas
+    (-0.20, 1.00),               # x negatif = di luar frame (sengaja, supaya marka kiri tidak terpotong)
+    (1.10, 1.00),
+    (0.65, 0.45),
+    (0.37, 0.45),
+]
+ROI_FALLBACK = True              # True -> jika ROI menghasilkan <2 garis, coba ulang hanya dengan membuang langit
 
-# --- Geometri ---
-FRAME_W, FRAME_H = 1280, 720
-Y_TOP = 0                    # ujung atas garis yang digambar (0 = sampai batas atas layar)
-Y_REF = int(FRAME_H * 0.6)   # baris acuan untuk menghitung lane_center & error
+# --- Deteksi tepi & garis ---
+HOUGH_THRESHOLD = 50
+HOUGH_MIN_LINE = 15
+HOUGH_MAX_GAP = 20               # 60 untuk 1280 px -> 30 untuk 640 px
+MIN_ABS_SLOPE = 0.5              # buang garis yang terlalu landai (horizontal)
+LANE_END_RATIO = 0.6             # ujung atas garis hijau berada di 60% tinggi frame
 
-# --- ROI (koordinat ternormalisasi: x/FRAME_W, y/FRAME_H) ---
-ROI_POLYGON = [(0.0, 1.0), (1.0, 1.0), (0.78, 0.30), (0.12, 0.30)]
+# --- Pusat kamera & smoothing ---
+CENTER_OFFSET = 0                # geser titik tengah kamera (px), + ke kanan
+SMOOTH_ALPHA = 0.5               # 1.0 = tanpa smoothing (dipakai saat error kecil)
+SMOOTH_ALPHA_FAST = 0.9          # alpha saat error melompat jauh (respons lebih cepat)
+SMOOTH_JUMP_PX = 80              # selisih error (px, frame 640) yang dianggap lompatan
 
-# =========================================================
-# SUMBER TEPI (EDGE)
-# =========================================================
-#   "gray"          -> Canny pada citra grayscale (generik)
-#   "color_mask"    -> segmentasi warna (HSV) dulu, lalu Canny pada mask (stabil untuk lakban kuning)
-#   "gray_in_color" -> Canny grayscale, hanya tepi di sekitar area berwarna
-EDGE_SOURCE = "color_mask"
+# --- Single-line & hold (lane tetap diikuti walau 1 marka hilang) ---
+LANE_WIDTH_ALPHA = 0.10          # kecepatan belajar lebar lane (0.1 = halus)
+LANE_WIDTH_MIN_RATIO = 0.6       # tolak lebar baru < 0.6x lebar tersimpan
+LANE_WIDTH_MAX_RATIO = 1.4       # tolak lebar baru > 1.4x lebar tersimpan
+HOLD_SECONDS = 0.3               # tahan error terakhir saat lane hilang (detik)
 
-# --- Canny (dipakai untuk "gray" dan "gray_in_color") ---
-CANNY_AUTO = True
-OTSU_LOW_RATIO = 0.5
-OTSU_HIGH_RATIO = 1.0
-CANNY_SMOOTH = 0.2
-CANNY_LOW = 50
-CANNY_HIGH = 150
-BLUR_KERNEL = 9              # harus ganjil (1 = tanpa blur)
+SHOW_DEBUG_WINDOWS = False       # True -> tampilkan juga window Grayscale, Blur, Canny, ROI
+PRINT_MASTER_REPLY = False       # True -> tampilkan balasan master di terminal
 
-# --- Warna (HSV, OpenCV: H 0-179, S/V 0-255). Default: kuning ---
-HSV_LOW = (15, 80, 80)
-HSV_HIGH = (40, 255, 255)
-
-# --- Parameter Hough ---
-HOUGH_THRESHOLD = 30
-MIN_LINE_LENGTH = 50
-MAX_LINE_GAP = 40
-MIN_ABS_SLOPE = 0.5
-
-# --- Penolakan outlier per sisi (kiri/kanan) ---
-OUTLIER_PX = 80
-OUTLIER_SLOPE = 0.5
-
-# --- Debug window ---
-SHOW_DEBUG_WINDOWS = True    # toggle dengan [d]
-SHOW_EXTRA_DEBUG = False
-DEBUG_SCALE = 0.5
-
-DEBUG_WINDOWS = ["Canny Edge", "Hough Lines (raw)", "Color Mask", "Grayscale", "Gaussian Blur", "ROI / Mask"]
-TUNING_WINDOW = "Tuning"
-
-P = {
-    "auto": CANNY_AUTO,
-    "canny_low": CANNY_LOW,
-    "canny_high": CANNY_HIGH,
-    "blur_k": BLUR_KERNEL,
-    "hough_thr": HOUGH_THRESHOLD,
-    "min_len": MIN_LINE_LENGTH,
-    "max_gap": MAX_LINE_GAP,
-    "outlier_px": OUTLIER_PX,
-    "h_lo": HSV_LOW[0], "s_lo": HSV_LOW[1], "v_lo": HSV_LOW[2],
-    "h_hi": HSV_HIGH[0], "s_hi": HSV_HIGH[1], "v_hi": HSV_HIGH[2],
-}
+LABELS = {'0': "LURUS", '1': "KIRI", '2': "KANAN"}
 
 
 # =========================================================
 # SERIAL
 # =========================================================
 ser = None
-if USE_SERIAL:
-    try:
-        ser = serial.Serial(SERIAL_PORT, BAUDRATE, timeout=0)
-        time.sleep(2)   # tunggu Arduino reset
-        print(f"Serial terhubung: {SERIAL_PORT}")
-    except serial.SerialException as e:
-        print(f"[PERINGATAN] Gagal membuka {SERIAL_PORT}: {e}")
-        print("Lanjut tanpa kirim perintah ke Arduino.")
-        ser = None
-
 last_send_time = 0.0
 last_sent_error = None
+next_reconnect = 0.0
+
+
+def open_serial(wait_reset=True):
+    global ser
+    try:
+        ser = serial.Serial(SERIAL_PORT, BAUDRATE, timeout=0)
+        if wait_reset:
+            time.sleep(2)   # tunggu Arduino reset
+        print(f"Serial terhubung: {SERIAL_PORT}")
+        return True
+    except (serial.SerialException, OSError) as e:
+        print(f"[PERINGATAN] Gagal membuka {SERIAL_PORT}: {e}")
+        ser = None
+        return False
+
+
+def serial_lost(e):
+    global ser
+    print(f"[PERINGATAN] Serial terputus: {e}")
+    try:
+        if ser is not None:
+            ser.close()
+    except Exception:
+        pass
+    ser = None
+
+
+def try_reconnect():
+    global next_reconnect
+    if not USE_SERIAL or ser is not None:
+        return
+    now = time.time()
+    if now >= next_reconnect:
+        next_reconnect = now + RECONNECT_INTERVAL
+        open_serial(wait_reset=False)
+
+
+def _write_error(error):
+    global last_sent_error
+    e = int(max(-ERROR_LIMIT, min(ERROR_LIMIT, error)))
+    try:
+        ser.write(f"{e}\n".encode())
+        last_sent_error = e
+        return True
+    except (serial.SerialException, OSError) as ex:
+        serial_lost(ex)
+        return False
 
 
 def send_command(error):
-    """Kirim nilai error (px) ke master sebagai satu baris, mis. '-45\\n' (dibatasi SEND_INTERVAL)."""
-    global last_send_time, last_sent_error
+    """Kirim error (px) ke master sebagai satu baris, mis. '-45\\n' (dibatasi SEND_INTERVAL)."""
+    global last_send_time
     if ser is None:
         return
     now = time.time()
     if now - last_send_time >= SEND_INTERVAL:
-        e = int(max(-ERROR_LIMIT, min(ERROR_LIMIT, error)))
-        try:
-            ser.write(f"{e}\n".encode())
+        if _write_error(error):
             last_send_time = now
-            last_sent_error = e
-        except serial.SerialException:
-            pass
+
+
+def send_now(error):
+    """Kirim langsung tanpa pembatasan interval (pause / keluar)."""
+    if ser is None:
+        return
+    _write_error(error)
 
 
 def drain_serial():
-    """Kosongkan buffer balasan master supaya tidak penuh."""
+    """Kosongkan buffer balasan master."""
     if ser is None:
         return
     try:
         if ser.in_waiting:
             msg = ser.read(ser.in_waiting).decode(errors="ignore")
-            if PRINT_MASTER_REPLY:
+            if PRINT_MASTER_REPLY and msg.strip():
                 print("[MASTER]", msg.strip())
-    except serial.SerialException:
-        pass
+    except (serial.SerialException, OSError) as e:
+        serial_lost(e)
+
+
+if USE_SERIAL:
+    if not open_serial():
+        print("Lanjut tanpa kirim perintah ke Arduino (akan dicoba menyambung ulang).")
 
 
 # =========================================================
-# TRACKBAR TUNING
+# PELACAKAN LANE (lintas frame)
 # =========================================================
-TRACKBARS = [
-    ("Canny Auto (0/1)", "auto", 1),
-    ("Canny Low", "canny_low", 255),
-    ("Canny High", "canny_high", 255),
-    ("Blur (k=2n+1)", "blur_k", 15),
-    ("Hough Thr", "hough_thr", 150),
-    ("Min Len", "min_len", 300),
-    ("Max Gap", "max_gap", 200),
-    ("Outlier px", "outlier_px", 300),
-    ("H low", "h_lo", 179), ("S low", "s_lo", 255), ("V low", "v_lo", 255),
-    ("H high", "h_hi", 179), ("S high", "s_hi", 255), ("V high", "v_hi", 255),
-]
-
-
-def open_tuning():
-    cv2.namedWindow(TUNING_WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(TUNING_WINDOW, 480, 520)
-    for label, key, vmax in TRACKBARS:
-        if key == "blur_k":
-            init = (P["blur_k"] - 1) // 2
-        else:
-            init = int(P[key])
-        cv2.createTrackbar(label, TUNING_WINDOW, init, vmax, lambda v: None)
-
-
-def read_tuning():
-    for label, key, vmax in TRACKBARS:
-        pos = cv2.getTrackbarPos(label, TUNING_WINDOW)
-        if key == "auto":
-            P[key] = bool(pos)
-        elif key == "blur_k":
-            P[key] = 2 * pos + 1
-        elif key == "hough_thr":
-            P[key] = max(1, pos)
-        else:
-            P[key] = pos
-
-
-def close_tuning():
-    try:
-        cv2.destroyWindow(TUNING_WINDOW)
-    except cv2.error:
-        pass
-
-
-def print_params(last_thr):
-    print("\n# --- Parameter saat ini (salin ke bagian KONFIGURASI) ---")
-    print(f"CANNY_AUTO = {P['auto']}")
-    print(f"CANNY_LOW = {P['canny_low']}")
-    print(f"CANNY_HIGH = {P['canny_high']}")
-    if last_thr is not None:
-        print(f"# ambang Canny terakhir yang dipakai: low={last_thr[0]:.0f}, high={last_thr[1]:.0f}")
-    print(f"BLUR_KERNEL = {P['blur_k']}")
-    print(f"HSV_LOW = ({P['h_lo']}, {P['s_lo']}, {P['v_lo']})")
-    print(f"HSV_HIGH = ({P['h_hi']}, {P['s_hi']}, {P['v_hi']})")
-    print(f"HOUGH_THRESHOLD = {P['hough_thr']}")
-    print(f"MIN_LINE_LENGTH = {P['min_len']}")
-    print(f"MAX_LINE_GAP = {P['max_gap']}")
-    print(f"OUTLIER_PX = {P['outlier_px']}\n")
-
-
-# =========================================================
-# DETEKSI TEPI
-# =========================================================
-def roi_points():
-    return np.array([[(int(x * FRAME_W), int(y * FRAME_H)) for x, y in ROI_POLYGON]], np.int32)
-
-
-ROI_MASK = np.zeros((FRAME_H, FRAME_W), np.uint8)
-cv2.fillPoly(ROI_MASK, roi_points(), 255)
-
-MORPH_KERNEL = np.ones((5, 5), np.uint8)
-DILATE_KERNEL = np.ones((15, 15), np.uint8)
-thr_state = {"low": None, "high": None}
-
-
-def get_canny_thresholds(blur):
-    """Ambang Canny: otomatis (Otsu di dalam ROI + smoothing antar frame) atau manual."""
-    if not P["auto"]:
-        return float(P["canny_low"]), float(P["canny_high"])
-
-    pixels = blur[ROI_MASK > 0].reshape(-1, 1)
-    otsu, _ = cv2.threshold(pixels, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    high = min(255.0, otsu * OTSU_HIGH_RATIO)
-    low = min(high, otsu * OTSU_LOW_RATIO)
-
-    if CANNY_SMOOTH > 0 and thr_state["low"] is not None:
-        a = CANNY_SMOOTH
-        low = a * low + (1 - a) * thr_state["low"]
-        high = a * high + (1 - a) * thr_state["high"]
-    thr_state["low"], thr_state["high"] = low, high
-    return low, high
-
-
-def detect_edges(image):
-    """Kembalikan (canny, gray, blur, color_mask | None, (low, high) | None)."""
-    k = P["blur_k"] if P["blur_k"] % 2 == 1 else P["blur_k"] + 1
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    blur = gray if k <= 1 else cv2.GaussianBlur(gray, (k, k), 0)
-
-    color_mask = None
-    if EDGE_SOURCE in ("color_mask", "gray_in_color"):
-        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-        color_mask = cv2.inRange(hsv, (P["h_lo"], P["s_lo"], P["v_lo"]), (P["h_hi"], P["s_hi"], P["v_hi"]))
-        color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_OPEN, MORPH_KERNEL)
-        color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_CLOSE, MORPH_KERNEL)
-
-    if EDGE_SOURCE == "color_mask":
-        canny = cv2.Canny(cv2.GaussianBlur(color_mask, (5, 5), 0), 50, 150)
-        return canny, gray, blur, color_mask, None
-
-    low, high = get_canny_thresholds(blur)
-    canny = cv2.Canny(blur, low, high)
-
-    if EDGE_SOURCE == "gray_in_color":
-        canny = cv2.bitwise_and(canny, cv2.dilate(color_mask, DILATE_KERNEL))
-
-    return canny, gray, blur, color_mask, (low, high)
+lane_width = None        # lebar lane (px) di baris ukur, dipelajari saat 2 garis terlihat
+lane_center_est = None   # prediksi lane center (px) dari frame valid terakhir
+last_valid_error = 0     # error terakhir yang valid, untuk hold saat lane hilang
+last_valid_time = 0.0
 
 
 # =========================================================
 # DETEKSI MARKA
 # =========================================================
-def region_of_interest(image):
-    return cv2.bitwise_and(image, ROI_MASK)
+def apply_roi(edges):
+    """Terapkan ROI sesuai ROI_MODE. Mode 'none' mengembalikan citra apa adanya."""
+    if ROI_MODE == "none":
+        return edges
+
+    h, w = edges.shape[:2]
+    mask = np.zeros_like(edges)
+
+    if ROI_MODE == "horizon":
+        mask[int(h * HORIZON_RATIO):, :] = 255
+    elif ROI_MODE == "polygon":
+        pts = np.array([[(int(x * w), int(y * h)) for x, y in POLYGON_RATIO]], np.int32)
+        cv2.fillPoly(mask, pts, 255)
+    else:
+        return edges
+
+    return cv2.bitwise_and(edges, mask)
 
 
-def make_coordinates(image, line_parameters, y_top=Y_TOP):
-    """Garis dari dasar frame (y1) sampai y_top."""
+def draw_roi_outline(image):
+    """Gambar garis kuning batas ROI supaya mudah disetel."""
+    h, w = image.shape[:2]
+    if ROI_MODE == "polygon":
+        pts = np.array([(int(x * w), int(y * h)) for x, y in POLYGON_RATIO], np.int32)
+        cv2.polylines(image, [pts], True, (0, 255, 255), 1)
+    elif ROI_MODE == "horizon":
+        y = int(h * HORIZON_RATIO)
+        cv2.line(image, (0, y), (w, y), (0, 255, 255), 1)
+
+
+def make_coordinates(image, line_parameters):
     slope, intercept = line_parameters
     y1 = image.shape[0]
-    y2 = y_top
+    y2 = int(y1 * LANE_END_RATIO)
     if slope == 0:
         slope = 0.1
     x1 = int((y1 - intercept) / slope)
@@ -272,248 +210,245 @@ def make_coordinates(image, line_parameters, y_top=Y_TOP):
     return [x1, y1, x2, y2]
 
 
-def x_at(line, y):
-    """x pada ketinggian y untuk garis [x1, y1, x2, y2]."""
-    x1, y1, x2, y2 = line
-    if y2 == y1:
-        return x1
-    return x1 + (x2 - x1) * (y - y1) / (y2 - y1)
-
-
-def classify_segment(x1, y1, x2, y2, width):
-    """Kembalikan 'left' / 'right' / None. Memakai titik tengah segmen."""
-    dx = x2 - x1
-    if dx == 0:
+def x_at_row(line, y):
+    """Posisi x sebuah garis (ekstrapolasi) pada baris y tertentu."""
+    if line is None:
         return None
-    slope = (y2 - y1) / dx
-    if abs(slope) < MIN_ABS_SLOPE:
-        return None
-    x_mid = (x1 + x2) / 2
-    if slope < 0 and x_mid < width / 2:
-        return "left"
-    if slope > 0 and x_mid > width / 2:
-        return "right"
-    return None
+    x1, y1, x2, y2 = [float(v) for v in line]
+    if y1 == y2:
+        return x2
+    return x1 + (y - y1) * (x2 - x1) / (y2 - y1)
 
 
-def weighted_median(values, weights):
-    order = np.argsort(values)
-    v = np.asarray(values)[order]
-    w = np.asarray(weights)[order]
-    cum = np.cumsum(w)
-    return v[np.searchsorted(cum, cum[-1] / 2.0)]
-
-
-def fit_side(items):
-    """
-    items: list of (slope, intercept, length, x_ref, segment)
-    Kembalikan ((slope, intercept) | None, inliers, outliers).
-    """
-    if not items:
-        return None, [], []
-
-    ms = np.array([it[0] for it in items])
-    ls = np.array([it[2] for it in items])
-    xs = np.array([it[3] for it in items])
-
-    med_x = weighted_median(xs, ls)
-    med_m = weighted_median(ms, ls)
-
-    mask = (np.abs(xs - med_x) <= P["outlier_px"]) & (np.abs(ms - med_m) <= OUTLIER_SLOPE)
-    if not mask.any():
-        mask = np.abs(xs - med_x) <= P["outlier_px"]
-
-    inliers = [it for it, ok in zip(items, mask) if ok]
-    outliers = [it for it, ok in zip(items, mask) if not ok]
-
-    m = np.average(ms[mask], weights=ls[mask])
-    x_ref = np.average(xs[mask], weights=ls[mask])
-    b = Y_REF - m * x_ref
-    return (m, b), inliers, outliers
+def identify_side(x):
+    """Tentukan sisi satu garis ('left'/'right') dari prediksi lane center."""
+    if lane_width is None or lane_center_est is None:
+        return "left" if x < FRAME_W / 2 else "right"   # belum ada riwayat
+    d_left = abs(x - (lane_center_est - lane_width / 2.0))
+    d_right = abs(x - (lane_center_est + lane_width / 2.0))
+    return "left" if d_left <= d_right else "right"
 
 
 def average_slope_intercept(image, lines):
-    """Kembalikan (lane_lines, debug)."""
-    debug = {"left_in": [], "right_in": [], "outliers": []}
-    if lines is None:
-        return [], debug
+    """
+    Kelompokkan segmen Hough menjadi satu garis kiri dan satu garis kanan.
 
-    width = image.shape[1]
-    left_items, right_items = [], []
+    Klasifikasi memakai posisi x di baris BAWAH frame (bukan tanda slope dan
+    bukan syarat paruh layar), supaya garis tidak dibuang saat mobil miring.
+    Pemisah cluster diambil dari celah terbesar antar kandidat.
+
+    Return: (left_line, right_line); masing-masing bisa None.
+    """
+    if lines is None:
+        return None, None
+
+    h, w = image.shape[:2]
+    candidates = []
 
     for line in lines:
-        x1, y1, x2, y2 = [int(v) for v in line.reshape(4)]
-        side = classify_segment(x1, y1, x2, y2, width)
-        if side is None:
-            continue
-        slope = (y2 - y1) / (x2 - x1)
-        intercept = y1 - slope * x1
-        length = float(np.hypot(x2 - x1, y2 - y1))
-        x_ref = (Y_REF - intercept) / slope
-        item = (slope, intercept, length, x_ref, (x1, y1, x2, y2))
-        (left_items if side == "left" else right_items).append(item)
+        x1, y1, x2, y2 = line.reshape(4)
+        if x1 == x2:
+            continue          # garis vertikal sempurna, polyfit tidak stabil
+        slope, intercept = np.polyfit((x1, x2), (y1, y2), 1)
 
-    lane_lines = []
-    for side, items in (("left", left_items), ("right", right_items)):
-        params, inliers, outliers = fit_side(items)
-        if params is not None:
-            lane_lines.append(make_coordinates(image, params))
-        debug[f"{side}_in"] = [it[4] for it in inliers]
-        debug["outliers"] += [it[4] for it in outliers]
+        if abs(slope) < MIN_ABS_SLOPE:
+            continue          # buang garis terlalu landai (nat paving, dll)
 
-    return lane_lines, debug
+        x_bottom = (h - intercept) / slope
+        candidates.append((x_bottom, slope, intercept))
 
+    if not candidates:
+        return None, None
 
-def draw_raw_hough(clean_image, lines, debug):
-    """
-    Semua segmen mentah HoughLinesP.
-      Biru = dipakai (kiri), Oranye = dipakai (kanan), Merah = outlier, Abu = ditolak filter.
-      Garis putih tipis = batas ROI.
-    """
-    out = clean_image.copy()
-    cv2.polylines(out, roi_points(), True, (255, 255, 255), 2)
+    candidates.sort(key=lambda c: c[0])
 
-    used = set(debug["left_in"]) | set(debug["right_in"]) | set(debug["outliers"])
-    count = 0
-    if lines is not None:
-        count = len(lines)
-        for line in lines:
-            seg = tuple(int(v) for v in line.reshape(4))
-            if seg not in used:
-                cv2.line(out, seg[:2], seg[2:], (150, 150, 150), 1)
+    # Celah terbesar = pemisah antara marka kiri dan kanan
+    split = None
+    biggest_gap = 0.0
+    for i in range(len(candidates) - 1):
+        gap = candidates[i + 1][0] - candidates[i][0]
+        if gap > biggest_gap:
+            biggest_gap = gap
+            split = i + 1
 
-    for seg in debug["outliers"]:
-        cv2.line(out, seg[:2], seg[2:], (0, 0, 255), 2)
-    for seg in debug["left_in"]:
-        cv2.line(out, seg[:2], seg[2:], (255, 100, 0), 3)
-    for seg in debug["right_in"]:
-        cv2.line(out, seg[:2], seg[2:], (0, 140, 255), 3)
+    if split is None or biggest_gap < 0.10 * w:
+        # semua segmen jatuh di satu marka -> satu garis saja
+        params = np.mean([(c[1], c[2]) for c in candidates], axis=0)
+        return make_coordinates(image, params), None
 
-    cv2.putText(out, f"Segmen Hough: {count}", (30, FRAME_H - 30),
-                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
-    return out
-
-
-def show_scaled(name, img):
-    if DEBUG_SCALE != 1.0:
-        img = cv2.resize(img, None, fx=DEBUG_SCALE, fy=DEBUG_SCALE, interpolation=cv2.INTER_AREA)
-    cv2.imshow(name, img)
-
-
-def close_debug_windows():
-    for name in DEBUG_WINDOWS:
-        try:
-            cv2.destroyWindow(name)
-        except cv2.error:
-            pass
+    left = np.mean([(c[1], c[2]) for c in candidates[:split]], axis=0)
+    right = np.mean([(c[1], c[2]) for c in candidates[split:]], axis=0)
+    return make_coordinates(image, left), make_coordinates(image, right)
 
 
 # =========================================================
-# MAIN PROGRAM
+# BUKA KAMERA
 # =========================================================
-cap = cv2.VideoCapture(VIDEO_PATH)
+cap = None
+for api, api_name in ((cv2.CAP_DSHOW, "DSHOW"), (cv2.CAP_MSMF, "MSMF"), (cv2.CAP_ANY, "ANY")):
+    trial = cv2.VideoCapture(CAMERA_INDEX, api)
+    if trial.isOpened():
+        ok, test_frame = trial.read()          # baca dulu untuk memastikan kamera benar-benar aktif
+        if ok:
+            cap = trial
+            print(f"Kamera index {CAMERA_INDEX} terbuka (backend {api_name}), "
+                  f"resolusi asli {test_frame.shape[1]}x{test_frame.shape[0]}.")
+            break
+    trial.release()
+
+if cap is None:
+    print(f"[ERROR] Kamera index {CAMERA_INDEX} tidak bisa dibuka dengan backend apa pun.")
+    print("Jalankan camera_scan.py untuk mencari index kamera yang benar.")
+    if ser is not None:
+        send_now(0)
+        ser.close()
+    raise SystemExit
 
 print("\n--- Kontrol ---")
-print("[Spasi] Pause / Resume (roda dikembalikan lurus saat pause)")
+print("[Spasi] Pause / Resume (error 0 dikirim saat pause)")
 print("[s]     Tampilkan / Sembunyikan garis panduan")
-print("[d]     Tampilkan / Sembunyikan window debug (Canny, Hough raw, Color Mask)")
-print("[t]     Buka / Tutup window Tuning (trackbar Canny, Hough, HSV)")
-print("[p]     Cetak parameter saat ini ke terminal")
-print("[q]     Keluar\n")
+print("[r]     Tampilkan / Sembunyikan garis batas ROI")
+print("[q]     Keluar")
+print(f"ROI_MODE = {ROI_MODE} | ERROR_SCALE = {ERROR_SCALE:.2f}\n")
 
 paused = False
 show_guides = True
-show_debug = SHOW_DEBUG_WINDOWS
-tuning_open = False
+show_roi_outline = True
 last_combo = None
-last_thr = None
-prev_cmd = None   # untuk mencetak ke terminal hanya saat keputusan berubah
 
-LABELS = {'0': "LURUS", '1': "KIRI", '2': "KANAN"}
+smoothed_error = 0.0
+prev_cmd = None
+prev_log_time = 0.0
 
-while True:
-    key = cv2.waitKey(1) & 0xFF
-    if key == ord('q'):
-        break
-    elif key == ord(' '):
-        paused = not paused
+try:
+    while True:
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'):
+            break
+        elif key == ord(' '):
+            paused = not paused
+            if paused:
+                send_now(0)
+        elif key == ord('s'):
+            show_guides = not show_guides
+        elif key == ord('r'):
+            show_roi_outline = not show_roi_outline
+
+        try_reconnect()
+
         if paused:
-            send_command(0)
-    elif key == ord('s'):
-        show_guides = not show_guides
-    elif key == ord('d'):
-        show_debug = not show_debug
-        if not show_debug:
-            close_debug_windows()
-    elif key == ord('t'):
-        tuning_open = not tuning_open
-        if tuning_open:
-            open_tuning()
-        else:
-            close_tuning()
-    elif key == ord('p'):
-        print_params(last_thr)
+            send_command(0)              # keepalive: tetap kirim 0 supaya Mega tidak timeout
+            if last_combo is not None:
+                cv2.imshow("Lane Following", last_combo)
+            drain_serial()
+            time.sleep(0.02)
+            continue
 
-    if tuning_open:
-        read_tuning()
+        start_time = time.time()
 
-    if paused:
-        if last_combo is not None:
-            cv2.imshow("Lane Following", last_combo)
-        drain_serial()
-        continue
-
-    start_time = time.time()
-
-    ret, frame = cap.read()
-    if not ret:
-        if LOOP_VIDEO and isinstance(VIDEO_PATH, str):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)   # kembali ke frame pertama
-            prev_cmd = None
-            ret, frame = cap.read()
-            if not ret:
-                # fallback: buka ulang video jika cap.set() tidak didukung codec
-                cap.release()
-                cap = cv2.VideoCapture(VIDEO_PATH)
-                ret, frame = cap.read()
-                if not ret:
-                    print("\nGagal memutar ulang video.")
-                    break
-        else:
-            print("\nVideo selesai diputar.")
+        ret, frame = cap.read()
+        if not ret:
+            print("\nGagal membaca frame dari kamera (kamera terputus?).")
+            send_now(0)     # kamera putus -> roda langsung lurus
             break
 
-    image = cv2.resize(frame, (FRAME_W, FRAME_H))
-    clean = image.copy()          # salinan tanpa teks, untuk window debug
+        image = cv2.resize(frame, (FRAME_W, FRAME_H))
+        h, w = image.shape[:2]
 
-    canny, gray, blur, color_mask, thr = detect_edges(image)
-    last_thr = thr if thr is not None else last_thr
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (9, 9), 0)
 
-    roi = region_of_interest(canny)
-    lines = cv2.HoughLinesP(roi, 1, np.pi / 180, P["hough_thr"],
-                            minLineLength=P["min_len"], maxLineGap=P["max_gap"])
-    averaged_lines, hough_debug = average_slope_intercept(image, lines)
+        high_thresh, _ = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        batas_atas = high_thresh * 2.0
+        low_thresh = 0.5 * high_thresh
+        batas_bawah = low_thresh * 1.5
+        canny = cv2.Canny(blur, batas_bawah, batas_atas)
 
-    line_image = np.zeros_like(image)
-    center_x = (image.shape[1] // 2) - 50
+        roi = apply_roi(canny)
+        lines = cv2.HoughLinesP(roi, 2, np.pi / 180, HOUGH_THRESHOLD,
+                                minLineLength=HOUGH_MIN_LINE, maxLineGap=HOUGH_MAX_GAP)
+        left_line, right_line = average_slope_intercept(image, lines)
 
-    text = "NO LANE"
-    lane_error = 0       # 0 juga dikirim saat garis tidak terdeteksi -> roda lurus
+        used_fallback = False
+        detected = int(left_line is not None) + int(right_line is not None)
+        if ROI_FALLBACK and ROI_MODE != "none" and detected < 2:
+            edges_fb = canny.copy()
+            edges_fb[:int(h * HORIZON_RATIO), :] = 0       # buang bagian langit saja
+            lines_fb = cv2.HoughLinesP(edges_fb, 1, np.pi / 180, HOUGH_THRESHOLD,
+                                       minLineLength=HOUGH_MIN_LINE, maxLineGap=HOUGH_MAX_GAP)
+            fb_left, fb_right = average_slope_intercept(image, lines_fb)
+            if fb_left is not None and fb_right is not None:
+                left_line, right_line = fb_left, fb_right
+                used_fallback = True
 
-    for line in averaged_lines:
-        x1, y1, x2, y2 = [int(v) for v in line]
-        cv2.line(line_image, (x1, y1), (x2, y2), (0, 255, 0), 4)
+        line_image = np.zeros_like(image)
+        center_x = (w // 2) + CENTER_OFFSET
+        y_ref = int(h * LANE_END_RATIO)
 
-    if len(averaged_lines) == 2:
-        left_x = x_at(averaged_lines[0], Y_REF)
-        right_x = x_at(averaged_lines[1], Y_REF)
-        lane_center = int((left_x + right_x) / 2)
-        lane_error = lane_center - center_x
+        for line in (left_line, right_line):
+            if line is not None:
+                x1, y1, x2, y2 = [int(v) for v in line]
+                cv2.line(line_image, (x1, y1), (x2, y2), (0, 255, 0), 3)
 
-        if show_guides:
-            cv2.line(line_image, (lane_center, Y_TOP), (lane_center, FRAME_H), (255, 0, 0), 4)   # biru: pusat jalur
-            cv2.line(line_image, (center_x, Y_TOP), (center_x, FRAME_H), (0, 0, 255), 4)         # merah: pusat kamera
-            cv2.line(line_image, (center_x, Y_REF), (lane_center, Y_REF), (0, 255, 255), 3)      # kuning: error
+        lane_center = None
+        mode = "NO LANE"
+
+        if left_line is not None and right_line is not None:
+            # --- dua garis: titik tengah koridor + belajar lebar lane ---
+            xl = x_at_row(left_line, y_ref)
+            xr = x_at_row(right_line, y_ref)
+            w_now = xr - xl
+
+            if w_now > 0:
+                lane_center = (xl + xr) / 2.0
+                mode = "2 LINES"
+
+                if lane_width is None:
+                    lane_width = w_now
+                elif LANE_WIDTH_MIN_RATIO * lane_width < w_now < LANE_WIDTH_MAX_RATIO * lane_width:
+                    lane_width = (1 - LANE_WIDTH_ALPHA) * lane_width + LANE_WIDTH_ALPHA * w_now
+            else:
+                mode = "2 LINES (X)"      # garis saling silang, jangan dipakai
+
+        elif left_line is not None or right_line is not None:
+            # --- satu garis: rekonstruksi lane center dari lebar lane tersimpan ---
+            line = left_line if left_line is not None else right_line
+            x = x_at_row(line, y_ref)
+            side = identify_side(x)
+
+            if lane_width is not None:
+                lane_center = x + lane_width / 2.0 if side == "left" else x - lane_width / 2.0
+                mode = f"1 LINE ({'L' if side == 'left' else 'R'})"
+            else:
+                mode = "1 LINE (W?)"      # lebar lane belum pernah terukur
+
+        if lane_center is not None:
+            raw_error = lane_center - center_x
+            jump = abs(raw_error - smoothed_error)
+            alpha = SMOOTH_ALPHA_FAST if jump > SMOOTH_JUMP_PX else SMOOTH_ALPHA
+            smoothed_error = alpha * raw_error + (1 - alpha) * smoothed_error
+            lane_error = int(round(smoothed_error * ERROR_SCALE))
+
+            lane_center_est = lane_center
+            last_valid_error = lane_error
+            last_valid_time = time.time()
+
+            if show_guides:
+                y_top = int(h * 0.55)
+                y_mid = int(h * 0.76)
+                lane_cx = int(round(lane_center))
+                cv2.line(line_image, (lane_cx, y_top), (lane_cx, h), (255, 0, 0), 3)
+                cv2.line(line_image, (center_x, y_top), (center_x, h), (0, 0, 255), 3)
+                cv2.line(line_image, (center_x, y_mid), (lane_cx, y_mid), (0, 255, 255), 2)
+        else:
+            # --- tidak ada lane: tahan error terakhir, lalu luruh ke 0 ---
+            elapsed = time.time() - last_valid_time if last_valid_time else 1e9
+            if elapsed <= HOLD_SECONDS:
+                lane_error = int(round(last_valid_error * (1.0 - elapsed / HOLD_SECONDS)))
+                mode += " | HOLD"
+            else:
+                lane_error = 0
+                smoothed_error = 0.0
 
         if lane_error < -TURN_THRESHOLD:
             text = "TURN LEFT"
@@ -522,46 +457,47 @@ while True:
         else:
             text = "STRAIGHT"
 
-    cmd = CMD_MAP.get(text, '0')   # hanya untuk tampilan terminal
+        cmd = {"TURN LEFT": '1', "TURN RIGHT": '2'}.get(text, '0')   # hanya untuk tampilan terminal
 
-    # --- Kirim error ke Arduino master ---
-    send_command(lane_error)
-    drain_serial()
+        # --- Kirim error ke Arduino master (selalu, tiap SEND_INTERVAL) ---
+        send_command(lane_error)
+        drain_serial()
 
-    # --- Terminal: cetak hanya saat keputusan berubah ---
-    if cmd != prev_cmd:
-        print(f"{LABELS[cmd]} | {text} | error {lane_error} px")
-        prev_cmd = cmd
+        # --- Terminal: cetak hanya saat keputusan berubah ---
+        if cmd != prev_cmd:
+            print(f"{LABELS[cmd]} | {text} | error {lane_error} px | {mode}")
+            prev_cmd = cmd
 
-    # --- Tampilan ---
-    proc_time = (time.time() - start_time) * 1000
-    cv2.putText(image, text, (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
-    cv2.putText(image, f"Error: {lane_error} px", (50, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-    cv2.putText(image, f"Proc: {proc_time:.1f} ms", (50, 125), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 150, 0), 2)
-    serial_status = "ON" if ser is not None else "OFF"
-    sent = "-" if last_sent_error is None else str(last_sent_error)
-    cv2.putText(image, f"Serial: {serial_status} | Sent: {sent}", (50, 160),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 200, 200), 2)
+        # --- Tampilan ---
+        proc_time = (time.time() - start_time) * 1000
+        if proc_time > 400 and time.time() - prev_log_time > 2:
+            print(f"[PERINGATAN] Proses lambat ({proc_time:.0f} ms), Mega timeout di 500 ms")
+            prev_log_time = time.time()
 
-    combo = cv2.addWeighted(image, 0.8, line_image, 1, 1)
-    last_combo = combo
-    cv2.imshow("Lane Following", combo)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        cv2.putText(image, text, (15, 30), font, 0.8, (0, 255, 255), 2)
+        cv2.putText(image, f"Error: {lane_error} px (skala 1280) | {mode}", (15, 58), font, 0.5, (255, 255, 255), 1)
+        cv2.putText(image, f"Proc: {proc_time:.1f} ms | W: {int(lane_width) if lane_width else '-'} px", (15, 80), font, 0.5, (255, 150, 0), 1)
+        serial_status = "ON" if ser is not None else "OFF"
+        sent = "-" if last_sent_error is None else str(last_sent_error)
+        cv2.putText(image, f"Serial: {serial_status} | Sent: {sent} | ROI: {ROI_MODE}{' (FALLBACK)' if used_fallback else ''}",
+                    (15, 102), font, 0.45, (200, 200, 200), 1)
 
-    if show_debug:
-        canny_view = canny.copy()
-        if thr is not None:
-            label = f"Canny {'AUTO' if P['auto'] else 'MANUAL'}: low={thr[0]:.0f} high={thr[1]:.0f}"
-        else:
-            label = "Canny pada Color Mask"
-        cv2.putText(canny_view, label, (30, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, 255, 2)
-        show_scaled("Canny Edge", canny_view)
-        show_scaled("Hough Lines (raw)", draw_raw_hough(clean, lines, hough_debug))
-        if color_mask is not None:
-            show_scaled("Color Mask", color_mask)
-        if SHOW_EXTRA_DEBUG:
-            show_scaled("Grayscale", gray)
-            show_scaled("Gaussian Blur", blur)
-            show_scaled("ROI / Mask", roi)
+        if show_roi_outline:
+            draw_roi_outline(image)
+
+        combo = cv2.addWeighted(image, 0.8, line_image, 1, 1)
+        last_combo = combo
+        cv2.imshow("Lane Following", combo)
+
+        if SHOW_DEBUG_WINDOWS:
+            cv2.imshow("Grayscale", gray)
+            cv2.imshow("Gaussian Blur", blur)
+            cv2.imshow("Canny Edge", canny)
+            cv2.imshow("ROI / Mask", roi)
+
+except KeyboardInterrupt:
+    print("\nDihentikan (Ctrl+C).")
 
 # =========================================================
 # BERSIH-BERSIH
@@ -571,11 +507,13 @@ cv2.destroyAllWindows()
 
 if ser is not None:
     try:
-        ser.write(b"0\n")      # error 0 -> roda kembali lurus
-        time.sleep(0.2)
+        for _ in range(3):
+            ser.write(b"0\n")      # error 0 -> roda kembali lurus
+            time.sleep(0.05)
+        time.sleep(0.1)
         drain_serial()
         ser.close()
-    except serial.SerialException:
+    except (serial.SerialException, OSError):
         pass
 
 print("Selesai.")
