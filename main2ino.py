@@ -59,6 +59,18 @@ LANE_WIDTH_MIN_RATIO = 0.6       # tolak lebar baru < 0.6x lebar tersimpan
 LANE_WIDTH_MAX_RATIO = 1.4       # tolak lebar baru > 1.4x lebar tersimpan
 HOLD_SECONDS = 0.3               # tahan error terakhir saat lane hilang (detik)
 
+# --- Segmentasi warna kuning (tahan pantulan lantai mengkilap) ---
+USE_COLOR_LANE = True            # True -> warna kuning jadi sumber utama, Hough cadangan
+YELLOW_LO = (12, 60, 50)         # HSV bawah: H 0-179, S 0-255, V 0-255 (kalibrasi bila perlu)
+YELLOW_HI = (40, 255, 255)       # HSV atas
+COLOR_BAND_PX = 6                # tebal pita baris ukur (px), total +/-COLOR_BAND_PX
+COLOR_MIN_MARK_PX = 3            # lebar minimal marka di baris ukur (px)
+COLOR_VERIFY_PX = 25             # jendela vertikal uji kesinambungan (px)
+COLOR_VERTICAL_RATIO = 0.6       # minimal fraksi baris berisi kuning di jendela itu
+COLOR_MATCH_TOL_RATIO = 0.30     # toleransi geser marka dari prediksi (x lebar lane)
+COLOR_PAIR_MIN_RATIO = 0.55      # lebar pasangan minimal (x lebar lane tersimpan)
+COLOR_PAIR_MAX_RATIO = 1.50      # lebar pasangan maksimal (x lebar lane tersimpan)
+
 SHOW_DEBUG_WINDOWS = False       # True -> tampilkan juga window Grayscale, Blur, Canny, ROI
 PRINT_MASTER_REPLY = False       # True -> tampilkan balasan master di terminal
 
@@ -229,6 +241,97 @@ def identify_side(x):
     return "left" if d_left <= d_right else "right"
 
 
+def yellow_mask(image):
+    """Mask HSV untuk marka kuning; None bila warna kuning tidak terdeteksi."""
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, YELLOW_LO, YELLOW_HI)
+    if cv2.countNonZero(mask) < 200:
+        return None                  # tidak ada kuning -> biarkan Hough bekerja
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    return mask
+
+
+def color_row_marks(mask, y_ref, expect_left=None, expect_right=None, width_ref=None):
+    """
+    Posisi x marka kiri/kanan dari mask kuning di sekitar baris ukur.
+
+    Pengaman:
+      - kesinambungan vertikal: bercak/refleksi pendek dibuang;
+      - gerbang waktu: pasangan dipilih yang paling dekat dengan prediksi;
+      - kewajaran lebar: lebar pasangan harus dekat dengan lebar lane tersimpan.
+    """
+    h, w = mask.shape[:2]
+    y0 = max(0, y_ref - COLOR_BAND_PX)
+    y1 = min(h, y_ref + COLOR_BAND_PX + 1)
+    xs = np.flatnonzero(mask[y0:y1, :].any(axis=0))
+    if xs.size == 0:
+        return None, None
+
+    gap = max(14, int(0.04 * w))     # celah pemisah antar cluster (ketat, anti-nyambung)
+    groups = []
+    start = prev = xs[0]
+    for x in xs[1:]:
+        if x - prev > gap:
+            groups.append((start, prev))
+            start = x
+        prev = x
+    groups.append((start, prev))
+    groups = [(a, b) for a, b in groups if (b - a + 1) >= COLOR_MIN_MARK_PX]
+    if not groups:
+        return None, None
+
+    # --- kesinambungan vertikal: marka memanjang, refleksi biasanya bercak ---
+    v0 = max(0, y_ref - COLOR_VERIFY_PX)
+    v1 = min(h, y_ref + COLOR_VERIFY_PX + 1)
+    band_v = mask[v0:v1, :]
+    rows_v = max(1, band_v.shape[0])
+    dx = int(0.05 * w)
+    centers = []
+    for a, b in groups:
+        lo = max(0, a - dx)
+        hi = min(w, b + dx + 1)
+        presence = float(band_v[:, lo:hi].any(axis=1).mean())
+        if presence >= COLOR_VERTICAL_RATIO:
+            centers.append((a + b) / 2.0)
+    if not centers:
+        return None, None
+
+    # --- tanpa prediksi: pakai cluster paling kiri & paling kanan ---
+    if expect_left is None or expect_right is None or not width_ref:
+        if len(centers) == 1:
+            return centers[0], None
+        return centers[0], centers[-1]
+
+    # --- pilih pasangan yang paling masuk akal (gerbang waktu + lebar) ---
+    expect_mid = (expect_left + expect_right) / 2.0
+    best = None
+    for i in range(len(centers)):
+        for j in range(i + 1, len(centers)):
+            span = centers[j] - centers[i]
+            if not (COLOR_PAIR_MIN_RATIO * width_ref <= span <= COLOR_PAIR_MAX_RATIO * width_ref):
+                continue
+            mid = (centers[i] + centers[j]) / 2.0
+            score = abs(span - width_ref) + 0.5 * abs(mid - expect_mid)
+            if best is None or score < best[0]:
+                best = (score, centers[i], centers[j])
+
+    tol = COLOR_MATCH_TOL_RATIO * width_ref
+    if best is not None and abs(best[1] - expect_left) <= tol and abs(best[2] - expect_right) <= tol:
+        return best[1], best[2]
+
+    # --- pasangan tidak yakin: coba satu sisi saja (mode single-line) ---
+    c = min(centers, key=lambda v: min(abs(v - expect_left), abs(v - expect_right)))
+    if abs(c - expect_left) <= abs(c - expect_right):
+        return (c if abs(c - expect_left) <= tol else None), None
+    return None, (c if abs(c - expect_right) <= tol else None)
+
+
+def mark_to_line(x, y_bottom, y_top):
+    """Garis bantu vertikal di posisi x, supaya logika lane bisa dipakai apa adanya."""
+    return [int(round(x)), y_bottom, int(round(x)), y_top]
+
+
 def average_slope_intercept(image, lines):
     """
     Kelompokkan segmen Hough menjadi satu garis kiri dan satu garis kanan.
@@ -354,6 +457,7 @@ try:
 
         image = cv2.resize(frame, (FRAME_W, FRAME_H))
         h, w = image.shape[:2]
+        y_ref = int(h * LANE_END_RATIO)
 
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         blur = cv2.GaussianBlur(gray, (9, 9), 0)
@@ -364,14 +468,43 @@ try:
         batas_bawah = low_thresh * 1.5
         canny = cv2.Canny(blur, batas_bawah, batas_atas)
 
-        roi = apply_roi(canny)
+        mask_yellow = yellow_mask(image) if USE_COLOR_LANE else None
+        canny_lines = canny
+        if mask_yellow is not None:
+            gate = cv2.dilate(mask_yellow, np.ones((9, 9), np.uint8))
+            canny_lines = cv2.bitwise_and(canny, gate)     # buang tepi glare/nat keramik
+
+        roi = apply_roi(canny_lines)
         lines = cv2.HoughLinesP(roi, 2, np.pi / 180, HOUGH_THRESHOLD,
                                 minLineLength=HOUGH_MIN_LINE, maxLineGap=HOUGH_MAX_GAP)
-        left_line, right_line = average_slope_intercept(image, lines)
+        h_left, h_right = average_slope_intercept(image, lines)
+
+        # Warna kuning jadi sumber utama; Hough hanya cadangan
+        c_left = c_right = None
+        if mask_yellow is not None:
+            expect_left = expect_right = None
+            if lane_width is not None and lane_center_est is not None:
+                expect_left = lane_center_est - lane_width / 2.0
+                expect_right = lane_center_est + lane_width / 2.0
+            c_left, c_right = color_row_marks(mask_yellow, y_ref,
+                                              expect_left, expect_right, lane_width)
+
+        color_found = int(c_left is not None) + int(c_right is not None)
+        if c_left is not None and c_right is not None:
+            left_line = mark_to_line(c_left, h, y_ref)
+            right_line = mark_to_line(c_right, h, y_ref)
+            src = "C"
+        elif color_found == 1:
+            left_line = mark_to_line(c_left, h, y_ref) if c_left is not None else None
+            right_line = mark_to_line(c_right, h, y_ref) if c_right is not None else None
+            src = "C"
+        else:
+            left_line, right_line = h_left, h_right
+            src = "H"
 
         used_fallback = False
         detected = int(left_line is not None) + int(right_line is not None)
-        if ROI_FALLBACK and ROI_MODE != "none" and detected < 2:
+        if ROI_FALLBACK and ROI_MODE != "none" and detected < 2 and color_found == 0:
             edges_fb = canny.copy()
             edges_fb[:int(h * HORIZON_RATIO), :] = 0       # buang bagian langit saja
             lines_fb = cv2.HoughLinesP(edges_fb, 1, np.pi / 180, HOUGH_THRESHOLD,
@@ -379,11 +512,11 @@ try:
             fb_left, fb_right = average_slope_intercept(image, lines_fb)
             if fb_left is not None and fb_right is not None:
                 left_line, right_line = fb_left, fb_right
+                src = "H"
                 used_fallback = True
 
         line_image = np.zeros_like(image)
         center_x = (w // 2) + CENTER_OFFSET
-        y_ref = int(h * LANE_END_RATIO)
 
         for line in (left_line, right_line):
             if line is not None:
@@ -401,14 +534,14 @@ try:
 
             if w_now > 0:
                 lane_center = (xl + xr) / 2.0
-                mode = "2 LINES"
+                mode = f"2 LINES [{src}]"
 
                 if lane_width is None:
                     lane_width = w_now
                 elif LANE_WIDTH_MIN_RATIO * lane_width < w_now < LANE_WIDTH_MAX_RATIO * lane_width:
                     lane_width = (1 - LANE_WIDTH_ALPHA) * lane_width + LANE_WIDTH_ALPHA * w_now
             else:
-                mode = "2 LINES (X)"      # garis saling silang, jangan dipakai
+                mode = f"2 LINES (X) [{src}]"      # garis saling silang, jangan dipakai
 
         elif left_line is not None or right_line is not None:
             # --- satu garis: rekonstruksi lane center dari lebar lane tersimpan ---
@@ -418,9 +551,9 @@ try:
 
             if lane_width is not None:
                 lane_center = x + lane_width / 2.0 if side == "left" else x - lane_width / 2.0
-                mode = f"1 LINE ({'L' if side == 'left' else 'R'})"
+                mode = f"1 LINE ({'L' if side == 'left' else 'R'}) [{src}]"
             else:
-                mode = "1 LINE (W?)"      # lebar lane belum pernah terukur
+                mode = f"1 LINE (W?) [{src}]"      # lebar lane belum pernah terukur
 
         if lane_center is not None:
             raw_error = lane_center - center_x
@@ -495,6 +628,8 @@ try:
             cv2.imshow("Gaussian Blur", blur)
             cv2.imshow("Canny Edge", canny)
             cv2.imshow("ROI / Mask", roi)
+            if mask_yellow is not None:
+                cv2.imshow("Yellow Mask", mask_yellow)
 
 except KeyboardInterrupt:
     print("\nDihentikan (Ctrl+C).")
